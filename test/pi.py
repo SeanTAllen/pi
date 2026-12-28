@@ -4,6 +4,7 @@ import queue
 import subprocess
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -53,17 +54,32 @@ def run(root, server):
     subprocess.run(['pi','install',str(package)],cwd=root,env=env,check=True)
     pi = subprocess.Popen(['pi','--mode','rpc','--model','test/parent'],env=env,cwd=root,
                           stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+    responses = queue.Queue()
     log = []
     def read():
         for line in pi.stdout:
             event = json.loads(line)
             log.append(event)
+            if event['type'] == 'response':
+                responses.put(event)
             if event['type'] == 'extension_error':
                 print(line[:500], flush=True)
     threading.Thread(target=read,daemon=True).start()
 
-    def send(**args):
-        print(json.dumps(args),file=pi.stdin,flush=True)
+    def rpc(command, **args):
+        print(json.dumps(dict(type=command, **args)), file=pi.stdin, flush=True)
+        response = responses.get(timeout=10)
+        assert response['command'] == command and response['success'], response
+        return response.get('data')
+
+    def idle():
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            state = rpc('get_state')
+            if not state['isStreaming'] and not state['pendingMessageCount']:
+                return state
+            time.sleep(0.02)
+        raise AssertionError('Pi did not finish the turn')
 
     def request():
         try:
@@ -71,8 +87,53 @@ def run(root, server):
         except queue.Empty:
             raise AssertionError(str(log[-2:])[:1000])
 
+    def check_session_switch():
+        owner = idle()
+        rpc('prompt', message='start a review')
+        _, answer = request()
+        answer.put([('subagent', dict(assignment='review', tools=[]))])
+        for _ in range(2):
+            body, answer = request()
+            last = body['messages'][-1]
+            if last['role'] == 'tool':
+                task = json.loads(last['content'])
+                assert task['state'] == 'running'
+                answer.put('continue without waiting')
+            else:
+                assert last['content'][-1]['text'] == 'review'
+                child = answer
+
+        idle()
+        switched = rpc('new_session')
+        assert not switched['cancelled']
+        assert rpc('get_state')['sessionId'] != owner['sessionId']
+        child.put('private review result')
+        rpc('prompt', message='other conversation')
+        body, answer = request()
+        assert body['messages'][-1]['content'][-1]['text'] == 'other conversation'
+        assert 'private review result' not in str(body['messages'])
+        answer.put([('tasks', dict(action='list'))])
+        body, answer = request()
+        assert json.loads(body['messages'][-1]['content']) == []
+        answer.put('no tasks here')
+        idle()
+        messages = rpc('get_messages')['messages']
+        assert task['id'] not in str(messages) and 'private review result' not in str(messages)
+
+        resumed = rpc('switch_session', sessionPath=owner['sessionFile'])
+        assert not resumed['cancelled']
+        body, answer = request()
+        history = str(body['messages'][:-1])
+        assert 'start a review' in history and 'other conversation' not in history
+        result = json.loads(body['messages'][-1]['content'][0]['text'])
+        assert result['id'] == task['id'] and result['state'] == 'completed'
+        assert result['output'] == 'private review result'
+        answer.put('received the review')
+        assert idle()['sessionId'] == owner['sessionId']
+        print('PASS Pi task ownership across a session switch')
+
     try:
-        send(type='prompt',message='parent marker')
+        rpc('prompt', message='parent marker')
         first, reply = request()
         assert {'tasks','background','subagent','zulip'} <= toolnames(first), toolnames(first)
         reply.put([('zulip',dict(action='status'))])
@@ -120,6 +181,7 @@ def run(root, server):
         command = outcomes['printf shell-output; exit 3']
         assert command['exitCode'] == 3 and command['output'] == 'shell-output'
         print('PASS Pi package, parallel children, model, history, tools and three completion turns')
+        check_session_switch()
     finally:
         pi.stdin.close()
         try:

@@ -1,0 +1,23 @@
+name: Test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Test with the standard libraries
+        run: timeout 60 node --test test/*.test.mjs
+      - name: Test the standalone Pi package
+        run: |
+          curl -fsSL --retry 3 https://github.com/earendil-works/pi/releases/download/v1.12.0/pi-linux-x64.tar.gz -o "$RUNNER_TEMP/pi.tar.gz"
+          cd "$RUNNER_TEMP"
+          echo "993e539ef8b49a0b90e6ea2bf343521af1f340917e4bbeef66c30b71711a0966  pi.tar.gz" | sha256sum --check
+          mkdir standalone
+          tar xf pi.tar.gz -C standalone --strip-components=1
+          PATH="$PWD/standalone:$PATH" timeout 60 python3 "$GITHUB_WORKSPACE/test/pi.py"

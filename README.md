@@ -7,3 +7,5 @@ Install all three with `pi install git:github.com/SeanTAllen/pi`. Tested with Pi
 - `/zulip` connects this conversation to its bot. The agent can use the `zulip` tool. Set up Python 3 and the [Zulip skill](https://github.com/SeanTAllen/agent-skills/tree/main/skills/zulip) first.
 
 Children share your working directory. A tool selection does not isolate the filesystem.
+
+test
